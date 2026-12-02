@@ -432,25 +432,39 @@ async function discoverAndCache(cfg:TrendingConfig){
 // MOJO uses licensed, direct-stream video sources only. No YouTube API,
 // iframe, embed, search, or cached YouTube record is used by live task flows.
 const playableVideoChecks=new Map<string,{ok:boolean;checkedAt:number}>();
+const lastKnownPlayableAt=new Map<string,number>();
+const videoHealthInFlight=new Map<string,Promise<boolean>>();
 function shuffleVideos<T>(items:T[]):T[]{
   const result=[...items];
   for(let i=result.length-1;i>0;i--){const j=randomInt(i+1);[result[i],result[j]]=[result[j],result[i]];}
   return result;
 }
 async function isDirectVideoPlayable(url:string):Promise<boolean>{
+  const now=Date.now();
   const cached=playableVideoChecks.get(url);
-  if(cached&&Date.now()-cached.checkedAt<10*60_000)return cached.ok;
-  let ok=false;
-  try{
-    const response=await fetch(url,{method:"GET",headers:{Range:"bytes=0-1",Accept:"video/*"},signal:AbortSignal.timeout(6500),redirect:"follow"});
-    const type=String(response.headers.get("content-type")||"").toLowerCase();
-    ok=(response.status===200||response.status===206)&&
-      (type.startsWith("video/")||type.includes("octet-stream"));
-    await response.body?.cancel().catch(()=>{});
-  }catch{ok=false;}
-  playableVideoChecks.set(url,{ok,checkedAt:Date.now()});
-  if(playableVideoChecks.size>200){for(const [key,value] of playableVideoChecks){if(Date.now()-value.checkedAt>20*60_000)playableVideoChecks.delete(key);}}
-  return ok;
+  // Positive health results are reusable; negative results expire quickly so
+  // one transient CDN/network outage cannot suppress a source for ten minutes.
+  if(cached&&now-cached.checkedAt<(cached.ok?30*60_000:30_000))return cached.ok;
+  const pending=videoHealthInFlight.get(url);
+  if(pending)return pending;
+  const check=(async()=>{
+    let ok=false;
+    try{
+      const response=await fetch(url,{method:"GET",headers:{Range:"bytes=0-1",Accept:"video/*"},signal:AbortSignal.timeout(4500),redirect:"follow"});
+      const type=String(response.headers.get("content-type")||"").toLowerCase();
+      ok=(response.status===200||response.status===206)&&
+        (type.startsWith("video/")||type.includes("octet-stream"));
+      await response.body?.cancel().catch(()=>{});
+    }catch{ok=false;}
+    const checkedAt=Date.now();
+    playableVideoChecks.set(url,{ok,checkedAt});
+    if(ok)lastKnownPlayableAt.set(url,checkedAt);
+    if(playableVideoChecks.size>200){for(const [key,value] of playableVideoChecks){if(checkedAt-value.checkedAt>60*60_000)playableVideoChecks.delete(key);}}
+    if(lastKnownPlayableAt.size>200){for(const [key,value] of lastKnownPlayableAt){if(checkedAt-value>24*60*60_000)lastKnownPlayableAt.delete(key);}}
+    return ok;
+  })();
+  videoHealthInFlight.set(url,check);
+  try{return await check;}finally{videoHealthInFlight.delete(url);}
 }
 export async function getTrendingVideosForClient(clientId:string,count:number){
   const wanted=Math.max(1,Math.min(100,Math.trunc(Number(count)||1)));
@@ -458,7 +472,14 @@ export async function getTrendingVideosForClient(clientId:string,count:number){
   const recent=new Set(recentRows.map(row=>String(row.videoId||"")));
   const shuffled=shuffleVideos(OPEN_LICENSED_VIDEO_FALLBACKS);
   const validated=await Promise.all(shuffled.map(async video=>({video,ok:await isDirectVideoPlayable(video.videoId)})));
-  const playable=validated.filter(row=>row.ok).map(row=>row.video);
+  let playable=validated.filter(row=>row.ok).map(row=>row.video);
+  // If every health probe temporarily fails, reuse a recently verified
+  // licensed source rather than failing task creation. The browser still
+  // reports a genuine playback failure if the stream itself is unavailable.
+  if(!playable.length){
+    const now=Date.now();
+    playable=shuffled.filter(video=>now-(lastKnownPlayableAt.get(video.videoId)||0)<24*60*60_000);
+  }
   if(!playable.length)throw providerError("NO_PLAYABLE_VIDEO","No licensed video source is responding right now. Please try again shortly.");
   const fresh=shuffleVideos(playable.filter(video=>!recent.has(video.videoId)));
   const fallback=shuffleVideos(playable.filter(video=>recent.has(video.videoId)));
