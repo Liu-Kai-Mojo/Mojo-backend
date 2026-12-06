@@ -450,7 +450,7 @@ async function isDirectVideoPlayable(url:string):Promise<boolean>{
   const check=(async()=>{
     let ok=false;
     try{
-      const response=await fetch(url,{method:"GET",headers:{Range:"bytes=0-1",Accept:"video/*"},signal:AbortSignal.timeout(4500),redirect:"follow"});
+      const response=await fetch(url,{method:"GET",headers:{Range:"bytes=0-1",Accept:"video/*"},signal:AbortSignal.timeout(1500),redirect:"follow"});
       const type=String(response.headers.get("content-type")||"").toLowerCase();
       ok=(response.status===200||response.status===206)&&
         (type.startsWith("video/")||type.includes("octet-stream"));
