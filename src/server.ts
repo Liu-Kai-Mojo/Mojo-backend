@@ -10,7 +10,7 @@ import { prisma } from "./prisma.js";
 import { auth, hashPassword, verifyPassword, issueToken } from "./auth.js";
 import { registerSchema, loginSchema, movieSchema, messageSchema, taskSchema } from "./validation.js";
 import { uniqueUserId, uniqueMovieId, uniqueHistoryId, uniqueMessageId, uniqueSettingId, uniqueWalletTransactionId, uniqueWalletRequestId, uniqueTaskId, uniqueInviteCode, uniqueAuditLogId, uniqueTaskSessionId } from "./utils/codes.js";
-import { getTrendingVideosForClient, trendingConfig, normalizeMovieTitle } from "./trending.js";
+import { getTrendingVideosForClient, getCurrentTrailerCandidates, trendingConfig, normalizeMovieTitle } from "./trending.js";
 import { combinationFundingShortfallCents, isBonusAcknowledgedForContent, isProcessingTask } from "./taskEngineRules.js";
 
 const app=express();
@@ -298,8 +298,11 @@ function taskPublic(t:any,includeValues=false){
   const movieTitle=normalizeMovieTitle(String(t.movieTitle||t.videoTitle||t.title||"").trim());
   const moviePosterUrl=String(t.moviePosterUrl||"").trim();
   const movieReleaseDate=t.movieReleaseDate||t.videoPublishedAt||null;
-  const provider=String(t.videoProvider||"youtube").toLowerCase();
   const storedVideoId=String(t.videoId||"").trim();
+  const declaredProvider=String(t.videoProvider||"").toLowerCase();
+  // Older task rows may store a direct MP4 URL without a provider value.
+  // Infer the media type from the URL so these tasks remain playable.
+  const provider=declaredProvider||(/^https?:\/\/.+\.(?:mp4|m4v|webm|mov)(?:[?#].*)?$/i.test(storedVideoId)?"direct":"youtube");
   // Older rows can contain a full YouTube URL instead of the 11-character ID.
   // Normalize those values before building an iframe URL; encoding a full URL
   // as the ID produces a valid-looking but unplayable embed.
@@ -401,11 +404,20 @@ app.get("/api/client/movies",auth([Role.CLIENT]),asyncRoute(async(_req,res)=>{
   // Movie artwork is sourced only from the curated Movie catalogue. Never
   // substitute a video thumbnail: a trailer frame is not a theatrical poster.
   const catalogue=await prisma.movie.findMany({where:{published:true,posterUrl:{not:""}},orderBy:[{rating:"desc"},{year:"desc"}],take:30,select:{id:true,title:true,posterUrl:true,description:true,year:true,rating:true}});
-  const movies=catalogue.filter(movie=>/^https:\/\//i.test(movie.posterUrl)).map(movie=>({
+  const catalogueMovies=catalogue.filter(movie=>/^https:\/\//i.test(movie.posterUrl)).map(movie=>({
     id:movie.id,title:movie.title,poster:movie.posterUrl,moviePosterUrl:movie.posterUrl,
     thumbnailUrl:"",videoUrl:"https://www.youtube.com/results?search_query="+encodeURIComponent(movie.title+" official trailer"),
     description:movie.description,year:movie.year,rating:movie.rating
   }));
+  // Keep the poster carousel populated even when the database catalogue is
+  // empty or has not yet been seeded. These are curated openly licensed films.
+  const fallbackMovies=(await getCurrentTrailerCandidates()).map(video=>({
+    id:video.movieId,title:video.movieTitle,poster:video.moviePosterUrl,moviePosterUrl:video.moviePosterUrl,
+    thumbnailUrl:video.thumbnailUrl,videoUrl:video.videoId,videoId:video.videoId,provider:"direct",
+    description:video.description,year:video.movieYear,rating:0
+  }));
+  const knownIds=new Set(catalogueMovies.map(movie=>String(movie.id)));
+  const movies=[...catalogueMovies,...fallbackMovies.filter(movie=>!knownIds.has(String(movie.id)))].slice(0,30);
   res.set("Cache-Control","private, max-age=300");
   res.json({movies});
 }));
